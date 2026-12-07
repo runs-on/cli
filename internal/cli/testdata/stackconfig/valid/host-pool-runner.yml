@@ -1,0 +1,21 @@
+# BYOC runners define backend: byoc/<group>, exact cpu/ram, platform, and setup.
+runners:
+  guest:
+    backend: byoc/nitro
+    platform: linux/arm64
+    cpu: 2
+    ram: 4
+    extras: [s3-cache, git-cache]
+    preinstall: echo ready
+  setup-only:
+    backend: byoc/nitro
+    platform: linux/arm64
+    cpu: 1
+    ram: 2
+    prerun: echo hello
+github:
+  fleets:
+    metal:
+      runner: guest
+    metal-shaped:
+      runner: setup-only

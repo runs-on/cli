@@ -13,9 +13,22 @@ Note: the CLI only works with RunsOn >= v2.6.3, and each stack must use the matc
 - [`roc cleanup`](#roc-cleanup) - Delete a ref's caches and sticky-disk snapshots
 - [`roc lint`](#roc-lint) - Validate and lint runs-on configuration files
 
+### Sandboxes (RunsOn v4)
+- [`roc sandbox run`](#roc-sandbox-run) - Run a command in a fresh sandbox and exit with its code
+- [`roc sandbox new`, `fleets`, `ls`, `rm` & `roc info`](#roc-sandbox-new-fleets-ls-rm) - Start, list fleets/sandboxes, inspect and end sandboxes
+- [`roc sandbox ssh`, `exec`, `cp`, `forward`, `extend`](#roc-sandbox-ssh-exec-cp-forward-extend) - Reach a running sandbox over Session Manager
+- [Sandbox URIs and roles](#sandbox-uris-and-roles)
+
 ### Stack Management
+- [`roc stack config get`, `check`, `apply`](#roc-stack-config) - Read, validate and change a v4 stack's config: its images, runners, and products
+- [`roc stack secrets list`, `set`, `unset`](#roc-stack-secrets) - List, set and unset a v4 stack's SSM SecureString secrets (`/runs-on/v4/<env>/...`)
+- [`roc stack fleets ls`](#roc-stack-fleets) - See a v4 stack's fleets across GitHub, Sandbox, and Claude Code
+- [`roc stack byoc add`, `ls`, `drain`, `resume`, `rm`](#roc-stack-byoc) - Enroll and manage BYOC machines (`BYOC=true`, `backend: byoc/<group>`)
+- [`roc stack images build`, `ls`, `info`, `rm`](#roc-stack-images) - Build the stack's Lambda MicroVM images from a Dockerfile
 - [`roc stack doctor`](#roc-stack-doctor) - Diagnose RunsOn stack health and export troubleshooting info
 - [`roc stack logs`](#roc-stack-logs) - Stream all RunsOn application logs from CloudWatch
+- [`roc migrate check`](#roc-migrate-check) - List what changes on RunsOn v4 for the jobs a v3 stack ran lately
+- [`roc migrate config`](#roc-migrate-config) - Convert a v3 `.github-private` runs-on.yml into a v4 stack's config
 
 ### Other
 - [Installation](#installation) - Download and install the CLI
@@ -32,7 +45,7 @@ version for each stack so `roc` changes automatically when you enter its project
 directory:
 
 ```bash
-mise use --pin 'github:runs-on/cli[bin=roc]@3.7.1'
+mise use --pin 'github:runs-on/cli[bin=roc]@4.0.0-rc.3'
 ```
 
 Install the latest stable CLI as your global default:
@@ -44,7 +57,7 @@ mise use --global 'github:runs-on/cli[bin=roc]@latest'
 Run an exact version once without changing your configuration:
 
 ```bash
-mise x 'github:runs-on/cli[bin=roc]@3.7.1' -- roc version
+mise x 'github:runs-on/cli[bin=roc]@4.0.0-rc.3' -- roc version
 ```
 
 ### Download Binary
@@ -55,16 +68,16 @@ Download the exact CLI version that matches your stack from the
 Example (macOS ARM64):
 
 ```bash
-curl -fLo ./roc https://github.com/runs-on/cli/releases/download/v3.7.1/roc_v3.7.1_darwin_arm64
+curl -Lo ./roc https://github.com/runs-on/cli/releases/download/v4.0.0-rc.3/roc_v4.0.0-rc.3_darwin_arm64
 chmod a+x ./roc
-xattr -c ./roc  # clears the Gatekeeper quarantine flag, if any
+xattr -d com.apple.quarantine ./roc
 ./roc --help
 ```
 
 Example (Linux AMD64):
 
 ```bash
-curl -fLo ./roc https://github.com/runs-on/cli/releases/download/v3.7.1/roc_v3.7.1_linux_amd64
+curl -Lo ./roc https://github.com/runs-on/cli/releases/download/v4.0.0-rc.3/roc_v4.0.0-rc.3_linux_amd64
 chmod a+x ./roc
 ./roc --help
 ```
@@ -103,6 +116,8 @@ jobs:
 
 ## Resource Discovery
 
+For RunsOn v4, the CLI reads the stack's `/runs-on/<stack>/cli` SSM parameter (no secrets: the sandbox API URL, the resolver function, the log bucket and the roc roles). Without it, the CLI treats the stack as v3, as below.
+
 The CLI loads stack metadata from the standard stack config secret at
 `/runs-on/<stack>/stack-config`. For Fleet stacks, it falls back to the Fleet
 config secret at `/runs-on/<stack>/fleet-config`. If neither exists, the error
@@ -123,21 +138,397 @@ lookup for the tagged ECS service (`runs-on-stack-name=<stack>`) so it can
 check live service health. The CLI no longer relies on the older broad
 AppRunner-era discovery fallback.
 
+## Sandboxes (RunsOn v4)
+
+On a RunsOn v4 stack, `roc sandbox` manages sandboxes: EC2 instances, Lambda
+MicroVMs, or BYOC guests started on demand for one command or held for a while.
+Every sandbox creation picks **either** a named sandbox fleet (`--fleet <name>`)
+**or** an ad-hoc flex machine (`--flex 'cpu=4/image=ubuntu24-full-x64'`, or
+machine flags `--runner`, `--image`, `--family` (repeatable), `--cpu`, `--ram`,
+`--spot`, `--volume`, `--private`, `--nested-virt`, `--extras efs`). Specifying
+both or neither is refused.
+
+### `roc sandbox run`
+
+```bash
+roc sandbox run --fleet quick -- make test
+roc sandbox run --cpu 8 --image ubuntu24-full-x64 -e GREETING=hello -- make test
+roc sandbox run --flex 'cpu=4/image=ubuntu24-full-x64' -- make test
+```
+
+`roc sandbox run` asks the stack's sandbox API (`POST /v1/sandboxes`) for a
+sandbox, prints its URI on stderr, streams the command's stdout and stderr to
+stdout, prints a summary line on stderr (`exit 0 · 4m12s · c7a.2xlarge spot ·
+runs-on://… ended`) and exits with the command's exit code. The sandbox ends
+with the command.
+
+- One argument after `--` runs as a shell script (`roc sandbox run --fleet quick -- 'make && make test'`); several are quoted as words.
+- `-e K=V` sets a variable; `-e K` passes roc's own value. The API shows variable names, never values.
+- `--timeout 30m` ends the command and deletes the sandbox after that long (exit 124). `--ttl 2h` sets the sandbox's lifetime (with or without `--keep`). `--detach` prints the request's URI and returns.
+- `--json` prints one JSON line per output chunk, then a summary line.
+- `--keep` leaves the sandbox up after the command (until `--ttl`, 1h by default, or `roc sandbox rm`), for `roc sandbox ssh`, `exec` and `cp`. The command then runs through Run Command, so `-e` values travel in its parameters, which Run Command's history keeps.
+- Exit codes: the command's own; 124 on `--timeout` or the sandbox's TTL; 125 when no sandbox could run the command (the reason is printed); 130 on Ctrl-C, which deletes the sandbox; 1 for roc's own errors; 2 for bad flags.
+
+### `roc sandbox new`, `fleets`, `ls`, `rm` & `roc info`
+
+```bash
+roc sandbox fleets                                # list available sandbox fleets (and flex status)
+roc sandbox new --fleet quick --ttl 2h            # waits until the sandbox runs, prints its URI
+roc sandbox new --cpu 4 --ttl 2h                  # ad-hoc flex sandbox
+roc sandbox ls                                    # your open sandboxes
+roc sandbox ls --fleet quick --status running     # filter by fleet and/or status
+roc sandbox ls --all                              # every API sandbox of the team, with its owner
+roc sandbox ls --all --role operator              # every live sandbox of the stack, GitHub runners included
+roc info runs-on://us-east-1/runs-on/rq-01jbx4q8zv3m2kfh
+roc info https://github.com/OWNER/REPO/actions/runs/RUN/job/JOB --role operator   # a job, and why it still waits
+roc info https://claude.ai/code/SESSION --role operator    # the sandboxes a Claude Code session ran on
+roc sandbox rm rq-01jbx4q8zv3m2kfh --yes
+```
+
+`new`, `fleets`, `ls`, `info` and `rm` print JSON when stdout is not a terminal,
+or with `--json`. `rm` ends sandboxes started through the API (`roc sandbox
+run`, `roc sandbox new`); a GitHub runner's sandbox ends with its job.
+
+`roc sandbox run` and `roc sandbox new` say why they wait when the stack holds
+their launch back (the fleet or flex at its `max_concurrency`, EC2 refusing
+launches), and `roc info` shows it for a queued request.
+
+`roc info` on a GitHub job URL shows the job as the stack recorded it
+(labels, status, when it was queued), its sandboxes, and, while it is queued
+and the stack holds its launch back, a `Waiting` line that says why: EC2
+refused the last launches (with EC2's reason and the next try), instances
+did not boot, every enrolled BYOC host is busy, or the job's fleet or flex
+is at its `max_concurrency`. A job the stack has no record of
+gets an error that says what to check: its labels, and the GitHub App's webhook
+deliveries. A job that waits for a fleet's runner is recorded once a runner
+takes it: `roc stack fleets ls` says what its fleet waits for.
+
+### `roc sandbox ssh`, `exec`, `cp`, `forward`, `extend`
+
+```bash
+roc sandbox ssh rq-01jbx4q8zv3m2kfh                      # a root shell
+roc sandbox ssh rq-01jbx4q8zv3m2kfh htop                 # one command, with a terminal
+roc sandbox exec rq-01jbx4q8zv3m2kfh -- make test        # output streamed, its exit code returned
+roc sandbox cp ./build.tar.gz rq-01jbx4q8zv3m2kfh:/tmp/  # either way; one file, up to 5 GB
+roc sandbox forward rq-01jbx4q8zv3m2kfh --remote 8080 --local 18080
+roc sandbox extend rq-01jbx4q8zv3m2kfh --ttl 2h          # the time left, from now
+```
+
+Sandboxes are reached through AWS Session Manager only: no SSH keys, and no
+port opened. `ssh`, `forward` and `connect` use AWS's [Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), not the aws CLI: roc uses `session-manager-plugin` from your `PATH`, and otherwise downloads AWS's build (pinned version, checked against its checksum) into its own cache folder (`~/.cache/roc` on Linux, `~/Library/Caches/roc` on macOS, `%LocalAppData%\roc` on Windows) the first time it needs it. `exec` and `cp` go through Run Command and
+need nothing installed: `exec` streams the output and exits with the
+command's code (124 on `--timeout`, 125 when it could not run), and `cp`
+moves one file through the stack's bucket (`transfer/`, deleted after a day)
+and a presigned URL. A sandbox in a private subnet needs a route to the SSM
+endpoints (NAT or VPC endpoints).
+
+### `roc stack images`
+
+```bash
+roc stack images build py ./images/py                  # a Dockerfile and its context; waits for the build
+roc stack images build py ./images/py --size 512mb,2gb
+roc stack images build py ./images/py --force          # rebuild even when DIR has not changed
+roc stack images ls                                    # the built-in image, then yours
+roc stack images info py                               # each size's state and version, and why a build failed
+roc stack images info built-in                         # the stack's own image (it cannot be removed)
+roc stack images rm py --yes
+```
+
+Lambda MicroVM workloads use `backend=lambda` with an optional
+`size=512mb|1gb|2gb|4gb|8gb` (`2gb` by default) in a job's labels, or a custom
+runner in `runs-on.yml` / stack config with `backend: lambda` and `size: 2gb`,
+and an optional `image: NAME`. By default they start from the stack's built-in
+image (Amazon Linux 2023 with Docker), or from a custom image built with
+`roc stack images build NAME DIR`, picked with `image=NAME`
+(`runs-on=${{ github.run_id }}/backend=lambda/size=2gb/image=py`). Flex serves
+them only with a `lambda` entry in `github.flex.allow` or `sandbox.flex.allow`:
+`lambda: ["*"]` for every size, or sizes such as `lambda: [2gb]`. Lambda
+MicroVMs do not support Session Manager (`roc sandbox ssh`, `exec`, `cp`,
+`forward`).
+
+`DIR` holds a `Dockerfile` at its root, from an apt or dnf based image (Ubuntu,
+Debian, Amazon Linux, Fedora), and the files it copies (`.git` left out, up to
+256 MiB zipped). The stack appends its own layer (Docker, the runner, the
+agent) and builds one image per `--size` (`512mb`, `1gb`, `2gb`, `4gb`, or
+`8gb`; 2 GiB a vCPU; `2gb` by default), in a few minutes. Building
+again replaces the image; running MicroVMs keep the version they started on. A
+failed build is not retried until `DIR` changes unless `--force` is passed; its
+logs are in `/runs-on/<stack>/microvm-images`. The stack rebuilds every image
+when RunsOn is upgraded. CI jobs run images with their secrets, so only the
+stack's operator role builds or deletes them: `roc stack images build` and `rm`
+assume it unless `--role` says otherwise. Anyone with the sandbox API's policy
+lists them.
+
+### `roc stack config`
+
+```bash
+roc stack config get > stack.yml       # the stack's config
+roc stack config check stack.yml       # validate a file: no stack, no AWS access
+roc stack config apply stack.yml       # validate, save, and wait until the stack runs on it
+```
+
+A v4 stack's config is one YAML file: its `images`, its shared `runners`
+(hardware templates with `backend: ec2 | lambda | byoc/<group>`, and no IAM
+`policies:`), and its product sections (`github`, `sandbox`,
+`claude_code`), where fleets, flex rules, `max_concurrency`, schedules, and
+IAM `policies:` (from `AssignablePolicies`) live. v4 reads none of it from
+GitHub: there is no `.github-private` repository to keep.
+
+```yaml
+runners:
+  arm-large:
+    family: [m8g, c8g]
+    cpu: [8, 16]
+    image: ubuntu26-full-arm64
+  fast-py:
+    backend: lambda
+    size: 512mb
+    image: py
+github:
+  flex:
+    allowed_organizations: [acme, acme-labs]
+    allow:
+      ec2: ["*"]
+  fleets:
+    default:
+      runner: 2cpu-linux-x64
+      max_concurrency: 50
+      schedule:
+        - name: default
+          hot: 2
+sandbox:
+  fleets:
+    quick:
+      runner: fast-py
+      max_concurrency: 20
+```
+
+`roc stack config apply` validates the file, saves it as `config/stack.yml` in
+the stack's bucket and waits for the stack's controller, which starts the next
+controller on it and hands over (a little over a minute):
+
+- The controller runs on it: roc says so, and names the fleets that do not
+  listen for jobs yet, and why (exit 0).
+- The controller refuses it (an image it does not know, a product section the
+  stack's `Products` leave out), within seconds, or cannot get ready
+  on it in two starts, within a few minutes: roc prints why, puts the
+  previous config back and exits 1. The stack ran on the previous config
+  all along.
+- Another config is saved over it meanwhile (another `roc stack config apply`,
+  Terraform): roc says so and exits 1.
+- Neither within `--timeout` (5 minutes): roc exits 124 and leaves the file
+  as the stack's config; `roc stack config get` says where it stands.
+
+Jobs keep running across the handover, and the stack is without a controller
+for a few seconds of it: new jobs wait that long.
+Two applies at once never write over each other: the second one to write
+says the config changed, and changes nothing.
+`roc stack config check` checks the syntax, alias expansion limits, keys,
+`images`, `runners` (including `backend`, `size`, `zone`, `inherit`,
+built-in runner names, BYOC and Lambda MicroVM constraints), and `github`,
+`sandbox`, and `claude_code` sections (including timezone, schedule windows,
+`max_concurrency`, and duplicate GitHub fleet owners), and prints schema
+deprecation warnings on stderr; the controller has the last word on what only it
+knows (the built-in AMI images, the stack's products, what GitHub and EC2
+answer). `apply --no-check` skips roc's own validation, for a roc older than the
+stack that does not know a newer key. `-` reads the file from stdin.
+`roc stack config get` says on stderr when the stack does not run on the config
+it prints.
+
+When the Terraform module's `config` variable is set, Terraform owns the
+stack's config: `roc stack config apply` refuses to change it without
+`--force`, and the next `terraform apply` puts the module's back. Leave the
+variable empty to manage the config with roc (the Terraform module's README
+says how to hand an existing one over).
+Secrets (the license key, tokens) are not in the config: they are the stack's
+SecureString parameters under `/runs-on/v4/<Env>/`.
+
+`get` and `apply` assume the stack's operator role unless `--role` says
+otherwise. `--role config` assumes the stack's role for its config alone, and
+`--no-assume-role` uses your credentials as they are. Either way the rights are the
+stack's `ConfigOperatorPolicy`: `ssm:GetParameter` on `/runs-on/<stack>/cli`,
+`s3:GetObject` and `s3:ListBucket` on `config/*` in the stack's bucket, and
+`s3:PutObject` on `config/stack.yml`.
+
+#### Applying the config from a GitHub repository
+
+To keep `stack.yml` in a repository and have a workflow apply it, give the
+job a role of its own through GitHub's OIDC provider: a role that trusts
+`token.actions.githubusercontent.com` for that repository and branch (or
+environment) only, with the stack's `ConfigOperatorPolicyArn` output attached.
+No secret is stored anywhere.
+
+```yaml
+name: RunsOn config
+on:
+  pull_request:
+    paths: [runs-on/stack.yml]
+  push:
+    branches: [main]
+    paths: [runs-on/stack.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: runs-on/cli@main
+      - run: roc stack config check runs-on/stack.yml
+
+  apply:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    environment: runs-on-config
+    concurrency: runs-on-config
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: arn:aws:iam::123456789012:role/runs-on-config
+          aws-region: eu-west-1
+          role-session-name: config-${{ github.run_id }}
+          role-duration-seconds: 900
+      - uses: runs-on/cli@main
+      - run: roc stack config apply runs-on/stack.yml --stack runs-on-v4 --no-assume-role
+```
+
+Writing the config is a lot of power: it names the images, `preinstall`
+scripts, and assignable IAM policies of workloads the stack runs. So name one
+repository in the role's trust policy, never a wildcard, and one branch or
+environment:
+
+```json
+{
+  "Effect": "Allow",
+  "Principal": { "Federated": "arn:aws:iam::123456789012:oidc-provider/token.actions.githubusercontent.com" },
+  "Action": "sts:AssumeRoleWithWebIdentity",
+  "Condition": {
+    "StringEquals": {
+      "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+      "token.actions.githubusercontent.com:sub": "repo:ORG/REPO:environment:runs-on-config"
+    }
+  }
+}
+```
+
+With an `environment`, restrict it to the default branch and add reviewers;
+without one, the subject is `repo:ORG/REPO:ref:refs/heads/main`. Pull requests
+and other repositories get another subject and are refused by AWS. A job on
+`ubuntu-latest` (or a built-in RunsOn runner) cannot be locked out by the
+config it applies. `apply` fails the job, and puts the previous config back,
+when the controller refuses the file.
+
+### `roc stack secrets`
+
+List, set and unset a RunsOn v4 stack's SSM Parameter Store `SecureString` secrets under `/runs-on/v4/<env>/`. Secret values are never stored in Terraform state and never printed by `roc` (listing uses `ssm:DescribeParameters` metadata only). The controller reloads SSM parameters every minute.
+
+```bash
+# List expected and configured secrets (status + last updated, never values)
+roc stack secrets --stack runs-on-v4
+roc stack secrets list --stack runs-on-v4 --json
+
+# Set a secret (hidden TTY prompt, piped stdin, or --from-env)
+roc stack secrets set license --stack runs-on-v4
+printf '%s' "$RUNS_ON_LICENSE" | roc stack secrets set license --stdin --stack runs-on-v4
+roc stack secrets set github/enterprise-pat --from-env GITHUB_ENTERPRISE_PAT --stack runs-on-v4
+roc stack secrets set claude_code/my-fleet/environment-key --stack runs-on-v4
+
+# Delete a secret
+roc stack secrets unset github/enterprise-pat --stack runs-on-v4
+```
+
+Supported names (aliases in parentheses): `keys/license` (`license`), `github/enterprise-pat` (`enterprise-pat`), `github/stepsecurity-api-key` (`stepsecurity-api-key`), and `claude_code/<fleet>/environment-key`.
+
+### `roc stack fleets`
+
+```bash
+roc stack fleets ls                       # every fleet across github, sandbox, and claude_code
+roc stack fleets ls --product github      # filter by product (github, sandbox, claude_code)
+roc stack fleets ls --json
+```
+
+Lists the fleets of a v4 stack's config (`roc stack config`), as the controller
+published them to `CTL#fleets`. Each row shows the fleet's product, name,
+runner, backend(s), state (`starting`, `listening`, `failing`, `broken`,
+`retired`), queued count, active/standby counts, and `max_concurrency`. Under
+the table, roc says why for each fleet that is not simply listening (GitHub's
+answer, the config's error, the deletion date), and why a fleet's launches are
+held back (EC2 refusals, busy BYOC hosts, a limit). Operator role, as
+`roc stack byoc`. For sandbox users, `roc sandbox fleets` lists sandbox fleets
+alone via `GET /v1/fleets`.
+
+### `roc stack byoc`
+
+```bash
+roc stack byoc add mini-1 --group mac-arm64     # prints a one-time token, valid for an hour
+roc stack byoc ls                               # state, group, slots, vCPUs and memory in use, platforms
+roc stack byoc drain mini-1                     # no new jobs; running ones finish
+roc stack byoc resume mini-1
+roc stack byoc rm mini-1 --yes                  # revoked for good; withdraws an unused invitation too
+```
+
+A stack with `BYOC=true` runs runners with `backend: byoc/<group>` on machines
+you own (jobs wait for a free slot: there is no fallback to EC2), each
+running `runs-on-hostd`. `roc stack byoc add` invites one into `--group <group>`
+and prints its token; on the machine, as root, `runs-on-hostd enroll <token>`
+then `runs-on-hostd install` (`-driver firecracker` for a microVM per job on
+Linux with KVM, `-driver vz -image <Tart image>` for a macOS VM per job on a
+Mac). The token works once, within its hour: hand it over as a password. Hosts
+are named by id or name. `ls` shows each host's state: `enrolled` (not started
+yet), `ready`, `draining`, `silent` (not heard from for 90 seconds: no new job,
+its running jobs go on), `lost` (not heard from for 15 minutes: its jobs were
+ended; it takes jobs again once it reports) or `expired` (its certificate ran
+out while it was off: enroll it again; listed for 14 days or until `rm`). `rm`
+refuses the host at once, deletes its command queue, puts its certificates on
+the stack's revocation list and ends its jobs. Every `roc stack byoc` command
+assumes the stack's operator role unless `--role` says otherwise; `drain`,
+`resume` and `rm` wait for the controller to carry them out (up to a minute).
+
+### Sandbox URIs and roles
+
+Every sandbox and sandbox request has a URI,
+`runs-on://<region>/<stack>/<id>`, with an `sb-…` (sandbox) or `rq-…`
+(request) id: `roc sandbox run` and `roc sandbox new` print it, a v4 GitHub
+job's log shows it on its first line (`RunsOn sandbox: runs-on://…`), and a
+sandbox has it as `RUNS_ON_SANDBOX_URI`. `roc info`, `roc sandbox rm` and
+`roc logs` take a URI, or a bare id on `--stack` in the current region;
+`roc info`, `roc logs` and `roc connect` take a GitHub job URL or a Claude Code
+session's URL (`https://claude.ai/code/…`) too.
+
+A v4 stack creates three roles for roc, which your AWS credentials assume with
+`--role` (or an AWS profile with `role_arn`); `--no-assume-role` assumes none, where
+a command would assume the operator's by itself:
+
+- `--role sandboxes`: the sandbox API's commands (`roc sandbox run`, `new`, `fleets`, `ls`, `rm`, `extend`, plus `roc info` on `rq-` ids), and `logs`, `ssh`, `exec`, `cp` and `forward` on API sandboxes.
+- `--role config`: `roc stack config get` and `apply`, and nothing else.
+- `--role operator`: everything, GitHub runners, job URLs and Claude Code sessions included (`roc sandbox ls --all`, `roc stack fleets ls`, `roc stack byoc`, `roc stack images build|rm`, `logs JOB_URL`, `logs SESSION_URL`, `ssh` and `exec` on a runner, `connect`, `interrupt`), and the stack commands (`stack doctor`, `stack logs`).
+
+### v3 commands on a v4 stack
+
+- `roc connect` and `roc interrupt` take a sandbox URI or id as well as a job URL. On a job, `connect` opens the same shell as on v3 (`/home/runner` as root); `--watch` (`--wait` for `interrupt`) waits while the sandbox launches.
+- `roc interrupt` runs FIS as the stack's own interrupt role, which can only interrupt the stack's instances: the operator role needs no IAM rights of its own.
+- `roc stack logs` streams the controller's log.
+- `roc stack doctor` checks the controller's ECS service, the stack's CloudWatch alarms (any firing fails the check; 0 alarms warns when `CloudWatchAlarms=false`), the resolver and the sandbox API, then exports `checks.json` and the controller's log as a zip.
+- `roc logs --full` exports `timeline.log` (what `roc logs` prints, with the console), `diagnostics/resolver.json` (the sandbox and request records) and `sandboxes/<id>/` (every S3 log chunk as shipped: `agent/`, `output/`, `exec/`).
+
 ## Core Commands
 
 ### `roc connect`
 
 Connect to the instance running a specific job via SSM, by pasting the GitHub Actions job URL.
 
-This feature requires the AWS CLI and the [AWS Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html) to be installed on your local machine. `roc connect` looks for `aws` and `session-manager-plugin` on your `PATH` before looking up the job, so it fails at once when either is missing, even with `--watch`.
+This feature needs the [AWS Session Manager plugin](https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager-working-with-install-plugin.html), not the aws CLI. `roc connect` uses `session-manager-plugin` from your `PATH`, or installs AWS's build in its own cache folder (see "Sandboxes"), before looking up the job, so a failed install stops it at once, even with `--watch`.
 
-`roc connect` works on macOS, Linux and Windows. On Windows, it runs `aws ssm start-session` as a child process attached to the console, so Ctrl-C goes to the remote shell instead of ending `roc`.
+`roc connect` works on macOS, Linux and Windows. On Windows, it runs the plugin as a child process attached to the console, so Ctrl-C goes to the remote shell instead of ending `roc`.
 
 `roc connect` finds the job's instance through the stack's job diagnostics resolver Lambda, so your AWS credentials need `lambda:InvokeFunction` on it. The CLI and stack versions must match; if the resolver is missing from stack config, the command reports a version mismatch.
-
-`roc connect` and `roc interrupt` act only on an instance that the selected stack's own record of the job (its Flex job row or Fleet claim) names. When only GitHub's runner name points at an instance, for example a job that ran on another stack or a self-hosted runner the stack has no record of, they refuse it; with `roc connect --watch` or `roc interrupt --wait` they keep waiting for the stack's record. `roc interrupt` also checks the instance's `runs-on-stack-name` tag, and its `runs-on-repo-full-name` tag against the job's repository, because on Flex the stack's record copies the runner name from GitHub. `roc connect` relies on the stack's record alone.
-
-Every command that takes a job URL refuses a job that the stack recorded under another repository than the one in the URL, so a URL cannot pair one repository's path with another repository's job. If the repository was renamed after the job ran, pass the URL with the name it had then.
 
 ```
 Usage:
@@ -162,9 +553,11 @@ AWS_PROFILE=runs-on-admin roc connect https://github.com/runs-on/runs-on/actions
 
 Fetch RunsOn server and instance logs for a specific GitHub Actions job URL. Use the `--include` flag to specify additional streamed log types, or `--full` to export a complete diagnostic archive.
 
+On a RunsOn v4 stack, `roc logs` also takes a sandbox URI or id, and a job URL resolves to the job's sandboxes. It shows one timeline: the sandbox's lifecycle (requested, launched, assigned, ended and why), the controller's lines about it, the agent's own log (read from S3 `agent/` chunks first, falling back to CloudWatch `<instance>/agent` for older sandboxes) and, for `roc sandbox run` and API sandboxes, the command's output; `--include console` adds the EC2 console (for Lambda MicroVMs, it points to `/runs-on/<stack>/sandboxes/microvms`). `--watch` follows until the sandbox ends. A Claude Code session's URL (`https://claude.ai/code/…`, as the Claude apps show it) resolves to every sandbox the session ran on, newest last: a session let go while idle resumes on a new one. Logs and job records are kept 7 days. `--full` exports them as a zip (see "v3 commands on a v4 stack").
+
 ```
 Usage:
-  roc logs JOB_URL [flags]
+  roc logs JOB_URL|SESSION_URL|SANDBOX [flags]
 
 Flags:
   -f, --format string         Output format: long (default) or short (default "long")
@@ -251,13 +644,13 @@ Global Flags:
 ```
 
 **Requirements:**
-- The target instance must be a running spot instance launched by the selected stack (tagged `runs-on-stack-name` with the stack name)
+- The target instance must be a running spot instance
 - AWS FIS service must be available in your region
 - AWS credentials with `lambda:InvokeFunction` on the stack's job diagnostics resolver, which finds the job's instance. The CLI and stack versions must match.
 - AWS credentials with `fis:ListExperimentTemplates`, `fis:CreateExperimentTemplate`, `fis:StartExperiment`, `fis:GetExperiment`, `fis:DeleteExperimentTemplate`, `ec2:DescribeInstances`, and `iam:GetRole` and `iam:PassRole` on the `aws-fis-itn` role. The first run, while that role does not exist yet, also needs `iam:CreateRole` and `iam:PutRolePolicy`.
 
 **How it works:**
-1. Validates the instance is a running spot instance of the selected stack
+1. Validates the instance is a running spot instance
 2. Creates an IAM role for FIS if it doesn't exist
 3. Creates and starts a FIS experiment to send the interruption
 4. Prints the experiment's progress until EC2 is due to interrupt the instance
@@ -411,7 +804,7 @@ Then add the hook to your `.pre-commit-config.yaml`:
 ```yaml
 repos:
   - repo: https://github.com/runs-on/cli
-    rev: v3.7.1  # Use the latest release tag
+    rev: v4.0.0-rc.3  # Use the latest release tag
     hooks:
       - id: roc-lint
 ```
@@ -509,6 +902,63 @@ AWS_PROFILE=runs-on-admin roc stack logs --watch 10s
 
 # Stream logs in short format without color
 AWS_PROFILE=runs-on-admin roc stack logs --format short --no-color
+```
+
+### `roc migrate check`
+
+List what changes on RunsOn v4 for the jobs a v3 Flex stack ran lately, before you deploy anything: run it against the v3 stack. It changes nothing, and needs no v4 stack.
+
+It reads the stack's application log with two CloudWatch Logs Insights queries (what the stack launched for each job, and the jobs that named a pool) and applies the rules of the [migration guide](https://runs-on.com/docs/maintenance/v4-migration/) that a job's labels and resolved runner can tell:
+
+- **Fails on v4**: pool jobs using `pool=`, which fail fast on v4 until updated to the pool's exact scale-set label (`runs-on/fleet=<pool>/env=<env>`).
+- **Changes on v4**: jobs that name no image and ran v3's default Ubuntu 24, which v4 runs on Ubuntu 26.
+- **Note**: jobs with `ssh=true`, or that ran with SSH open: v4 has no SSH, only `roc connect`.
+
+Each finding counts its jobs and repositories and lists them per repository with one job's URL, the most jobs first (15 lines in text; `--format json` has them all). The report ends with what a log cannot tell (`_extends` and the `.github-private` config, boost apps, egress IPs, IAM names), which the guide covers. On a v3 Fleet stack it only says that the pools' labels do not change. The exit status is 0 whatever it finds.
+
+It needs `secretsmanager:GetSecretValue` on the stack's config secret, and `logs:StartQuery` and `logs:GetQueryResults` on the stack's application log group. AWS bills Logs Insights per GB scanned ($0.005 in most regions): `--debug` prints how much a run scanned. Counts are of distinct jobs, which Logs Insights estimates above a few thousand.
+
+```
+Usage:
+  roc migrate check [flags]
+
+Flags:
+  -f, --format string   Output format: text or json (default "text")
+  -h, --help            help for check
+  -s, --since string    How far back to read the stack's jobs (e.g. 24h, 7d, 30d) (default "7d")
+
+Global Flags:
+  -d, --debug           Enable debug output
+      --region string   AWS region (default: your AWS configuration's)
+      --no-assume-role  v4 stacks: use your credentials as they are, where a command assumes the stack's operator role by itself (a CI job whose own role holds the rights)
+      --role string     v4 stacks: assume one of the stack's roc roles: operator, sandboxes or config
+      --stack string    CloudFormation stack name (default "runs-on")
+```
+
+Examples:
+
+```bash
+# What changes for the jobs of the last 7 days
+AWS_PROFILE=runs-on-admin roc migrate check --stack runs-on
+
+# A month of jobs, as JSON
+AWS_PROFILE=runs-on-admin roc migrate check --stack runs-on --since 30d --format json
+```
+
+### `roc migrate config`
+
+Convert the `runs-on.yml` of a v3 organization's `.github-private` repository (its pools, and the runners and images every repository extends) into a v4 stack's config, printed on stdout. v4 reads none of it from GitHub: the config is the stack's, set with the Terraform module's `config` variable or with [`roc stack config apply`](#roc-stack-config). It reads no stack and needs no AWS access.
+
+- `runners` and `images` are kept as they are (anchors expanded): v4 jobs and fleets name them, and a repository's own `.github/runs-on.yml` still adds to them or overrides them by name.
+- `github.flex` is set to serve every EC2 instance type and Lambda size, as a new stack's default config does (v3 served any `runs-on` label). Narrow its `allow` to change that.
+- Pools of `--env` (default `production`, which a v3 pool without an env is) are converted into `github.fleets` entries, keeping their runner, timezone, schedule and runner group. Their env is the v4 stack's `Env`; pools of another env belong to another stack.
+- `_extends` and `admins` are left out: v4 has neither.
+
+What is left out is listed on stderr. The exit status is 1 when the result is not a valid config yet (`roc stack config check`), with what is wrong. `roc stack config apply` replaces the stack's whole config: when the stack also serves `sandbox` or `claude_code`, merge the result into its config first.
+
+```bash
+roc migrate config .github-private/.github/runs-on.yml > stack.yml
+roc stack config apply stack.yml --stack runs-on-v4
 ```
 
 ## Contributing

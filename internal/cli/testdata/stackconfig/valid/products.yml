@@ -1,0 +1,2 @@
+{"sandbox": {"flex": {"allow": {"ec2": ["*.large"]}, "max_concurrency": 10, "max_ttl": "2h"}},
+ "claude_code": {"fleets": {"dev": {"runner": "2cpu-linux-arm64"}}}}

@@ -1,0 +1,48 @@
+# Own IAM policies, by name or ARN, from the stack's AssignablePolicies, live
+# on fleets and flex blocks (never on runners).
+runners:
+  deploy-ec2:
+    inherit: 2cpu-linux-x64
+  small-mv:
+    backend: lambda
+    size: 1gb
+  guest:
+    backend: byoc/nitro
+    platform: linux/arm64
+    cpu: 2
+    ram: 4
+github:
+  flex:
+    allow:
+      ec2: ["*"]
+    policies:
+      - read-artifacts
+  fleets:
+    deploy:
+      runner: deploy-ec2
+      policies:
+        - deploy-staging
+        - arn:aws:iam::123456789012:policy/read-artifacts
+      schedule:
+        - name: default
+          hot: 1
+    small:
+      runner: small-mv
+      policies:
+        - deploy-staging
+    metal:
+      runner: guest
+      policies:
+        - deploy-staging
+sandbox:
+  fleets:
+    deploy:
+      runner: deploy-ec2
+      policies:
+        - read-artifacts
+claude_code:
+  fleets:
+    ops:
+      runner: 2cpu-linux-x64
+      policies:
+        - read-artifacts

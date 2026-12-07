@@ -1,0 +1,250 @@
+# The annotated config/stack.yml of docs/v4/REFERENCE.md: roc stack config check
+# (TestCheckStackConfig) and the controller (TestConfigFixtures) both accept it.
+
+# ==============================================================================
+# 1. SHARED MACHINE CATALOG (images & runners — zero IAM policies here)
+# ==============================================================================
+
+images:
+  # Dynamic EC2 AMI selector (re-resolved every 5 minutes)
+  ubuntu-custom-arm64:
+    platform: linux                   # linux | windows
+    arch: arm64                       # x64 | arm64
+    owner: "123456789012"             # AWS account ID or alias
+    name: "acme-ubuntu26-arm64-*"     # EC2 DescribeImages Name filter
+    tags:
+      status: released
+    preinstall: |
+      echo "image preinstall"
+    prerun: |
+      echo "image prerun"
+
+  # Pinned EC2 AMI (only place an AMI ID may be configured)
+  pinned-windows:
+    platform: windows
+    arch: x64
+    ami: ami-0123456789abcdef0
+
+runners:
+  # Full EC2 CI runner (backend defaults to "ec2")
+  ci-heavy-arm64:
+    backend: ec2                      # optional ("ec2" by default)
+    inherit: 8cpu-linux-arm64
+    cpu: [8, 16]
+    ram: [16, 32]
+    family: [c8g, m8g]
+    image: ubuntu-custom-arm64
+    spot: pco                         # true | false | never | only | pco | lp | co | cop
+    volume: 100gb:gp3:250mibps:4000iops
+    sticky: build-cache:50gb:gp3
+    private: false
+    zone: [eu-west-1a, eu-west-1b]
+    tags: [cost-center=ci]
+    extras: [s3-cache, git-cache, ecr-cache, otel]
+    retry: [when-interrupted]
+    preinstall: |
+      apt-get update && apt-get install -y jq
+    prerun: |
+      echo "ready"
+
+  # EC2 x64 runner with nested virtualization
+  linux-kvm:
+    cpu: 8
+    ram: 16
+    family: [m8i.metal-24xl, c8i.2xlarge]
+    image: ubuntu26-full-x64
+    spot: false
+    nested-virt: true
+
+  # General-purpose Linux EC2 runner (reusable across github, sandbox, claude_code)
+  devbox-ec2:
+    cpu: 4
+    ram: 16
+    family: [m8g]
+    image: ubuntu26-full-arm64
+    volume: 60gb:gp3
+
+  # Lambda MicroVM runner (linux/arm64, ~2-3 s start, max 8h lifetime)
+  python-micro:
+    backend: lambda
+    size: 2gb                         # 512mb | 1gb | 2gb (default) | 4gb | 8gb
+    image: python                     # omit for "built-in", else name built via `roc stack images build`
+    preinstall: |
+      pip install --upgrade pytest
+
+  # BYOC — Linux (Nitro Sandboxes / Firecracker / Docker; requires BYOC=true)
+  nitro-arm64-4cpu:
+    backend: byoc/nitro-arm64         # targets hosts enrolled with `--group nitro-arm64`
+    platform: linux/arm64             # linux/x64 | linux/arm64 | windows/x64
+    cpu: 4
+    ram: 8
+    image: ubuntu26-full              # optional (hostd default when omitted)
+    extras: [s3-cache]
+
+  # BYOC — Windows
+  win-host-8cpu:
+    backend: byoc/win-2025
+    platform: windows/x64
+    cpu: 8
+    ram: 32
+    image: win-runner-ltsc2025
+
+
+# ==============================================================================
+# 2. GITHUB PRODUCT (requires `github` in `Products`)
+# ==============================================================================
+
+github:
+  # Flex mode: on-demand jobs via `runs-on=${{ github.run_id }}/...` labels.
+  # Omit `flex:` to disable Flex for GitHub.
+  flex:
+    allowed_organizations: [acme, acme-labs] # optional; defaults to [GitHubOrganization]
+    allow:                                   # required (at least one non-empty list)
+      ec2: ['c7*', 'm7*', 'c8*', 'm8*']      # omit/empty = EC2 disallowed in Flex
+      lambda: ['512mb', '1gb', '2gb']        # omit/empty = Lambda disallowed ('*' = all sizes)
+    policies: [EcrPullPrivate]               # optional (from AssignablePolicies)
+    max_concurrency: 200                     # optional; excess queued FIFO via Kernel.Hold
+    max_ttl: 6h                              # optional (default 12h; 1m..168h; 8h max on lambda)
+
+  # Fleets mode: one GitHub runner scale set per entry (`runs-on-<stack>-<name>`).
+  # Exact single label: `runs-on/fleet=<name>/env=<Env>` (except `dependabot` on production -> `dependabot`).
+  fleets:
+    # Default-org fleet with both hot (spot) and stopped (auto on-demand) standbys
+    ci-small:
+      runner: 2cpu-linux-x64                 # built-in (`spot: true`); `stopped` launches on-demand
+      runner_group: Default                  # optional (created private-only if missing)
+      policies: [EcrPullPrivate]
+      max_concurrency: 50
+      max_ttl: 2h
+      timezone: Europe/Paris
+      schedule:
+        - name: workhours
+          hot: 5                             # follows runner's `spot` setting
+          stopped: 10                        # always on-demand so EBS Stop/Start works
+          match:
+            day: [monday, tuesday, wednesday, thursday, friday]
+            time: ["08:00", "19:00"]
+        - name: offhours
+          hot: 0
+          stopped: 2
+
+    # Fleet targeting another organization (where the GitHub App is installed)
+    deploy-prod:
+      org: acme-labs                         # `org`, `repo`, `enterprise` are mutually exclusive
+      name: deploy                           # optional label override (lets two orgs share a fleet label)
+      runner: linux-kvm
+      runner_group: production-deploy
+      policies: [DeployPolicy]
+      max_concurrency: 5
+      max_ttl: 1h
+
+    # Fleet scoped to a single repository
+    firmware-repo:
+      repo: acme/firmware
+      runner: ci-heavy-arm64
+      policies: [EcrPullPrivate]
+      max_concurrency: 10
+      max_ttl: 3h
+
+    # Enterprise-level fleet (uses SSM `/runs-on/v4/<Env>/github/enterprise-pat`)
+    ent-large:
+      enterprise: acme
+      runner: 16cpu-linux-x64
+      runner_group: enterprise-shared
+      policies: [EcrPullPrivate]
+      max_concurrency: 30
+      max_ttl: 4h
+
+    # Lambda MicroVM fleet
+    fast-lint:
+      runner: python-micro
+      policies: [EcrPullPrivate]
+      max_concurrency: 100
+      max_ttl: 30m
+      schedule:
+        - name: always
+          hot: 3
+
+    # BYOC fleets (Linux Nitro, Windows) — `policies` delivered via controller-minted STS sessions
+    linux-nitro:
+      runner: nitro-arm64-4cpu
+      policies: [EcrPullPrivate]
+      max_concurrency: 40
+      max_ttl: 2h
+      schedule:
+        - name: workhours
+          hot: 2
+
+    windows-bare:
+      runner: win-host-8cpu
+      policies: [EcrPullPrivate]
+      max_concurrency: 8
+      max_ttl: 2h
+
+
+# ==============================================================================
+# 3. SANDBOX PRODUCT (requires `sandbox` in `Products`)
+# ==============================================================================
+
+sandbox:
+  # Flex mode: `POST /v1/sandboxes` with `"flex"` (object or label string).
+  # Omit `flex:` to restrict the Sandbox API to named `fleets`.
+  flex:
+    allow:
+      ec2: ['*.large', '*.xlarge', 'c8g.2xlarge']
+      lambda: ['*']
+    policies: [SandboxBaseRead]
+    max_concurrency: 20
+    max_ttl: 12h                             # caps request `ttl` (default request ttl = min(1h, max_ttl))
+
+  # Fleets mode: `POST /v1/sandboxes` with `"fleet": "<name>"` (EC2, Lambda, or BYOC)
+  fleets:
+    python:
+      runner: python-micro
+      policies: [ReadArtifacts]
+      max_concurrency: 30
+      max_ttl: 15m                           # both default and ceiling for request `ttl` on this fleet
+      timezone: UTC
+      schedule:
+        - name: default
+          hot: 3
+
+    devbox:
+      runner: devbox-ec2
+      policies: [ReadArtifacts, BedrockInvoke]
+      max_concurrency: 15
+      max_ttl: 4h
+      schedule:
+        - name: workhours
+          hot: 2
+          stopped: 5                         # on-demand paused EBS standbys
+          match:
+            day: [monday, tuesday, wednesday, thursday, friday]
+            time: ["08:00", "20:00"]
+
+
+# ==============================================================================
+# 4. CLAUDE CODE PRODUCT (requires `claude_code` in `Products`)
+# ==============================================================================
+
+claude_code:
+  # No `flex:` block: each fleet maps to a claude.ai Self-Hosted Environment
+  # via `/runs-on/v4/<Env>/claude_code/<fleet>/environment-key`.
+  # Fleet names: lowercase letters, digits, dashes, max 32 chars.
+  fleets:
+    team:
+      runner: devbox-ec2                     # EC2 sessions always run on-demand
+      policies: [BedrockInvoke]
+      max_concurrency: 10
+      max_ttl: 8h                            # default 8h (`--kill-session-after-min` + kernel TTL)
+      idle_timeout: 15m                      # default 15m (`--release-idle-session-min`; 0 = never)
+      exit_if_unused: 10m                    # default 10m (`--exit-if-unused-min`)
+      push_outcome_on_release: false         # default false
+      timezone: Europe/Paris
+      schedule:
+        - name: workhours
+          hot: 2                             # drives orchestrator `--min-idle 2`
+          stopped: 4                         # kernel paused-EBS on-demand standbys (~10 s resume)
+          match:
+            day: [monday, tuesday, wednesday, thursday, friday]
+            time: ["08:30", "19:30"]

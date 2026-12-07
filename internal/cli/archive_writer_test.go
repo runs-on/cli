@@ -43,6 +43,11 @@ func TestArchiveWriterWritesJSONBytesAndFileEntries(t *testing.T) {
 	if err := archive.writeBytes("instances\\i-123\\console.log", []byte("console line\n")); err != nil {
 		t.Fatalf("writeBytes returned error: %v", err)
 	}
+	for _, bad := range []string{"..", "logs/../../outside.txt", "logs\\..\\..\\outside.txt"} {
+		if err := archive.writeBytes(bad, []byte("x")); err == nil {
+			t.Fatalf("writeBytes(%q) wrote an entry outside the archive", bad)
+		}
+	}
 	if err := archive.Close(); err != nil {
 		t.Fatalf("Close returned error: %v", err)
 	}
