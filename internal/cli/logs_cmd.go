@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -51,16 +53,11 @@ func NewLogsCmd(stack *Stack) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "logs JOB_URL",
-		Short: "Fetch RunsOn and instance logs for a specific GitHub Actions job URL. Use --include to specify log types (run, console)",
+		Use:   "logs JOB_URL|SESSION_URL|SANDBOX",
+		Short: "Fetch RunsOn and instance logs for a GitHub Actions job URL, a v4 sandbox (runs-on://… or sb-…/rq-…), or the sandboxes of a Claude Code session (its claude.ai/code URL). Use --include to specify log types (run, console)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			ctx := cmd.Context()
-			job, err := parseGitHubJobURL(args[0])
-			if err != nil {
-				return err
-			}
-
 			watch, watchInterval, err := parseLogWatch(watchDuration)
 			if err != nil {
 				return err
@@ -68,6 +65,39 @@ func NewLogsCmd(stack *Stack) *cobra.Command {
 			if full && watch {
 				return fmt.Errorf("--full cannot be used with --watch")
 			}
+			v4Opts := func() *LogOptions {
+				return &LogOptions{Watch: watch, WatchInterval: watchInterval, Format: format,
+					NoColor: streamedLogColorDisabled(cmd.OutOrStdout(), noColor)}
+			}
+			if isSandboxRef(args[0]) {
+				v, ref, err := stack.loadRef(cmd, args[0])
+				if err != nil {
+					return err
+				}
+				return stack.v4Logs(cmd, v, v4LogTarget{id: ref.ID, label: v.uri(ref.ID)}, includeFlags, full, v4Opts())
+			}
+			if id, ok := claudeSession(args[0]); ok {
+				v, err := stack.v4(cmd, sandboxRef{})
+				if err != nil {
+					return fmt.Errorf("a Claude Code session runs on a v4 stack: %w", err)
+				}
+				return stack.v4Logs(cmd, v, v4LogTarget{id: id, label: args[0], session: true}, includeFlags, full, v4Opts())
+			}
+			job, err := parseGitHubJobURL(args[0])
+			if err != nil {
+				return err
+			}
+			// A v4 stack answers job URLs from its resolver; any other
+			// stack (no /runs-on/<stack>/cli parameter, or none readable)
+			// as before.
+			v, v4Err := stack.v4(cmd, sandboxRef{})
+			if v4Err == nil {
+				return stack.v4Logs(cmd, v, v4LogTarget{id: strconv.FormatInt(job.JobID, 10), label: job.URL}, includeFlags, full, v4Opts())
+			}
+			if !errors.Is(v4Err, errNotV4) {
+				return v4Err
+			}
+			debugLogger(cmd).Printf("not a v4 stack: %v", v4Err)
 
 			config, err := stack.discoverResources(cmd)
 			if err != nil {
@@ -128,9 +158,17 @@ This command streams all application logs from the RunsOn service, not filtered
 by specific jobs. Use this to monitor overall service activity and troubleshoot
 system-wide issues.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			config, err := stack.discoverResources(cmd)
-			if err != nil {
+			// A v4 stack's application log is its controller's.
+			var config *RunsOnConfig
+			if v, err := stack.v4(cmd, sandboxRef{}); err == nil {
+				config = &RunsOnConfig{StackName: v.Name, AWSConfig: v.cfg, ServiceLogGroupName: v.ControllerLogs}
+			} else if !errors.Is(err, errNotV4) {
 				return err
+			} else {
+				debugLogger(cmd).Printf("not a v4 stack: %v", err)
+				if config, err = stack.discoverResources(cmd); err != nil {
+					return err
+				}
 			}
 			if err := config.validateStackLogs(); err != nil {
 				return err

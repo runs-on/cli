@@ -1,0 +1,88 @@
+# Shared runners and images, referenced by github, sandbox, and claude_code fleets.
+runners:
+  arm-large: &arm
+    family: [m8g, c8g]
+    cpu: [8, 16]
+    image: ubuntu24-full-arm64
+    spot: false
+  arm-db:
+    <<: *arm
+    image: mine
+    zone: [us-east-1a, use1-az2]
+    sticky: cache:40gb
+  py-micro:
+    backend: lambda
+    size: 2gb
+    image: py
+  m4-studio:
+    backend: byoc/m4-studio
+    platform: macos/arm64
+    cpu: 4
+    ram: 6
+  linux-byoc:
+    backend: byoc/nitro
+    platform: linux/x64
+    cpu: 8
+    ram: 16
+images:
+  mine:
+    owner: "123456789012"
+    name: my-image-*
+    platform: linux
+    arch: arm64
+github:
+  flex:
+    allowed_organizations: [acme, acme-labs]
+    allow:
+      ec2: ["*"]
+      lambda: ["512mb", "2gb"]
+    max_concurrency: 100
+    max_ttl: 6h
+  fleets:
+    default:
+      runner: 2cpu-linux-x64
+      max_concurrency: 50
+      timezone: Europe/Paris
+      schedule:
+        - name: office
+          hot: 4
+          stopped: 2
+          match:
+            day: [monday, tuesday, wednesday, thursday, friday]
+            time: ["08:00", "19:00"]
+        - name: default
+          hot: 1
+    arm:
+      runner: arm-large
+      runner_group: ci
+      max_ttl: 2h
+    tools:
+      repo: acme-labs/tools
+      runner: arm-large
+    # One scale-set name in two organizations: two fleet keys.
+    labs-default:
+      name: default
+      org: acme-labs
+      runner: 2cpu-linux-x64
+    ios:
+      runner: m4-studio
+      schedule:
+        - name: default
+          hot: 2
+    metal:
+      runner: linux-byoc
+    py:
+      runner: py-micro
+      max_ttl: 2h
+sandbox:
+  flex:
+    allow:
+      ec2: ["c7g.*", "m7g.*"]
+      lambda: ["*"]
+    max_concurrency: 20
+    max_ttl: 2h
+  fleets:
+    py:
+      runner: py-micro
+      max_concurrency: 10
+      max_ttl: 1h

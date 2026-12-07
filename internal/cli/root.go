@@ -33,9 +33,15 @@ func NewRootCmd(stack *Stack) *cobra.Command {
 			// Flags and arguments are valid by now, so a failure is not a
 			// usage problem.
 			cmd.SilenceUsage = true
+			if region, _ := cmd.Flags().GetString("region"); region != "" {
+				stack.cfg.Region = region
+			}
 			return nil
 		},
 	}
+	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
+		return &ExitError{Code: exitUsage, Err: err}
+	})
 
 	defaultStack := "runs-on"
 	for _, envVar := range []string{"RUNS_ON_STACK_NAME", "RUNS_ON_STACK"} {
@@ -47,14 +53,20 @@ func NewRootCmd(stack *Stack) *cobra.Command {
 
 	cmd.PersistentFlags().String("stack", defaultStack, "CloudFormation stack name")
 	cmd.PersistentFlags().BoolP("debug", "d", false, "Enable debug output")
+	cmd.PersistentFlags().String("region", "", "AWS region (default: your AWS configuration's)")
+	cmd.PersistentFlags().String("role", "", "v4 stacks: assume one of the stack's roc roles: operator, sandboxes or config")
+	cmd.PersistentFlags().Bool("no-assume-role", false, "v4 stacks: use your credentials as they are, where a command assumes the stack's operator role by itself (a CI job whose own role holds the rights)")
 
 	cmd.AddCommand(
+		NewSandboxCmd(stack),
+		NewStackCmd(stack),
+		NewInfoCmd(stack),
 		NewLogsCmd(stack),
-		NewOtelCmd(stack),
 		NewConnectCmd(stack),
 		NewInterruptCmd(stack),
+		NewOtelCmd(stack),
 		NewCleanupCmd(stack),
-		NewStackCmd(stack),
+		NewMigrateCmd(stack),
 		NewLintCmd(),
 		NewVersionCmd(),
 	)

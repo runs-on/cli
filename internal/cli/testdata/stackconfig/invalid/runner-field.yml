@@ -1,0 +1,4 @@
+runners:
+  big:
+    family: [m7g]
+    colour: red

@@ -1,0 +1,8 @@
+# Only the controller knows the built-in AMI image catalog.
+runners:
+  custom:
+    image: nonexistent-image
+github:
+  fleets:
+    default:
+      runner: custom
