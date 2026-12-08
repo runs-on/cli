@@ -105,5 +105,9 @@ func archiveEntryName(entryPath string) (string, error) {
 	if entryName == "" || entryName == "." {
 		return "", fmt.Errorf("archive entry path is required")
 	}
+	// Entries come from S3 keys a job can write: none may leave the archive.
+	if entryName == ".." || strings.HasPrefix(entryName, "../") {
+		return "", fmt.Errorf("archive entry %q leaves the archive", entryPath)
+	}
 	return entryName, nil
 }

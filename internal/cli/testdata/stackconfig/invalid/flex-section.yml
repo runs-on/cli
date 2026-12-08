@@ -1,0 +1,4 @@
+flex:
+  env: production
+  repos: [acme/*]
+  allow: ["*"]

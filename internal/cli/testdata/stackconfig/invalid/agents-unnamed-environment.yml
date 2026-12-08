@@ -1,0 +1,4 @@
+agents:
+  claude_code:
+    runner: 2cpu-linux-arm64
+    max: 10

@@ -1,0 +1,4 @@
+# Only the controller knows the built-in runners.
+pools:
+  default:
+    runner: nope

@@ -45,3 +45,49 @@ func TestDebugFlagOnEveryCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestV4CommandTree(t *testing.T) {
+	root := NewRootCmd(&Stack{})
+	paths := [][]string{
+		{"sandbox", "run"},
+		{"sandbox", "new"},
+		{"sandbox", "fleets"},
+		{"sandbox", "ls"},
+		{"sandbox", "ssh"},
+		{"sandbox", "exec"},
+		{"sandbox", "cp"},
+		{"sandbox", "forward"},
+		{"sandbox", "extend"},
+		{"sandbox", "rm"},
+		{"stack", "config", "get"},
+		{"stack", "config", "check"},
+		{"stack", "config", "apply"},
+		{"stack", "fleets", "ls"},
+		{"stack", "byoc", "add"},
+		{"stack", "byoc", "ls"},
+		{"stack", "byoc", "drain"},
+		{"stack", "byoc", "resume"},
+		{"stack", "byoc", "rm"},
+		{"stack", "images", "build"},
+		{"stack", "images", "ls"},
+		{"stack", "images", "info"},
+		{"stack", "images", "rm"},
+		{"stack", "logs"},
+		{"stack", "doctor"},
+		{"info"},
+		{"logs"},
+		{"connect"},
+		{"interrupt"},
+		{"otel", "replay"},
+		{"lint"},
+		{"migrate", "check"},
+		{"migrate", "config"},
+		{"version"},
+	}
+	for _, p := range paths {
+		cmd, rest, err := root.Find(p)
+		if err != nil || len(rest) != 0 || cmd == root {
+			t.Errorf("Find(%v) = %q, rest=%v, err=%v; want exact command match", p, cmd.CommandPath(), rest, err)
+		}
+	}
+}

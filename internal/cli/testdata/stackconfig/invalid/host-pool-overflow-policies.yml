@@ -1,0 +1,12 @@
+# A host pool's overflow runs as the pool's sandboxes, without a role of its own.
+runners:
+  guest:
+    cpu: 2
+    ram: 4
+  spill:
+    cpu: 2
+    policies: [deploy-staging]
+pools:
+  metal:
+    runner: guest
+    hosts: { os: linux, arch: arm64, overflow: { runner: spill } }
