@@ -1,0 +1,5 @@
+agents:
+  claude_code:
+    dev:
+      runner: 2cpu-linux-arm64
+      ami: ami-0abc0abc

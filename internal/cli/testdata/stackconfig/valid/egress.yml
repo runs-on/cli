@@ -1,0 +1,36 @@
+github:
+  flex:
+    allow: {ec2: ["*"]}
+    egress:
+      security_groups: [sg-10000001, sg-10000002]
+      proxy: http://proxy.example:3128
+      no_proxy: [.example.net]
+  fleets:
+    ci:
+      runner: 2cpu-linux-x64
+      egress:
+        security_groups: [sg-10000002]
+        proxy: https://proxy.example:443
+        no_proxy: [10.0.0.0/8]
+sandbox:
+  flex:
+    allow: {ec2: ["*"]}
+    egress:
+      security_groups: [sg-10000003]
+      proxy: http://proxy.example:3128
+      no_proxy: [localhost]
+  fleets:
+    api:
+      runner: 2cpu-linux-x64
+      egress:
+        security_groups: [sg-10000004]
+        proxy: http://proxy.example:3128
+        no_proxy: ["::1"]
+claude_code:
+  fleets:
+    dev:
+      runner: 2cpu-linux-x64
+      egress:
+        security_groups: [sg-10000005]
+        proxy: http://proxy.example:3128
+        no_proxy: [192.0.2.1]

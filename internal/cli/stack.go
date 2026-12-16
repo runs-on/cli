@@ -27,8 +27,13 @@ RUNS_ON_STACK_NAME environment variable (defaults to "runs-on").`,
 	}
 
 	cmd.AddCommand(
-		NewDoctorCmd(stack),
+		NewConfigCmd(stack),
+		NewSecretsCmd(stack),
+		NewFleetsCmd(stack),
+		NewBYOCCmd(stack),
+		NewImagesCmd(stack),
 		NewStackLogsCmd(stack),
+		NewDoctorCmd(stack),
 	)
 
 	return cmd

@@ -14,7 +14,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
-	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/fis"
 	"github.com/aws/aws-sdk-go-v2/service/fis/types"
 	"github.com/aws/aws-sdk-go-v2/service/iam"
@@ -81,12 +80,26 @@ func NewInterruptCmd(stack *Stack) *cobra.Command {
 	var delay time.Duration
 
 	cmd := &cobra.Command{
-		Use:           "interrupt JOB_URL",
-		Short:         "Trigger a spot interruption on the instance running a specific job",
+		Use:           "interrupt JOB_URL|SANDBOX",
+		Short:         "Trigger a spot interruption on the instance running a specific job, or a v4 sandbox",
 		Args:          cobra.ExactArgs(1),
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if t, ok, err := stack.v4TargetOf(cmd, args[0]); err != nil || ok {
+				if err != nil {
+					return err
+				}
+				sb, err := await(cmd.Context(), cmd, wait, t.running)
+				if err != nil {
+					return err
+				}
+				if t.v.InterruptRole == "" {
+					return fmt.Errorf("stack %q has no interrupt role: update the stack", t.v.Name)
+				}
+				fmt.Fprintf(cmd.OutOrStdout(), "Found instance %s for %s\n", sb.Instance.ID, sb.URI)
+				return spotInterrupt(cmd.Context(), t.v.cfg, sb.Instance.ID, delay, t.v.InterruptRole, cmd.OutOrStdout(), debugLogger(cmd))
+			}
 			job, err := parseGitHubJobURL(args[0])
 			if err != nil {
 				return err
@@ -103,12 +116,9 @@ func NewInterruptCmd(stack *Stack) *cobra.Command {
 			out := cmd.OutOrStdout()
 			logger := debugLogger(cmd)
 
-			ec2Client := ec2.NewFromConfig(config.AWSConfig)
 			facts, err := lookupWorkflowJobFacts(ctx, config, job, wait, logger)
 			if err != nil {
-				// Waiting rarely helps when the stack has no record of
-				// GitHub's instance, so only suggest it when none is known.
-				if !wait && !errors.Is(err, errInstanceNotRecorded) {
+				if !wait {
 					return fmt.Errorf("%w. Use -w to wait for instance", err)
 				}
 				return err
@@ -116,97 +126,7 @@ func NewInterruptCmd(stack *Stack) *cobra.Command {
 			instanceID := facts.CurrentInstanceID
 
 			fmt.Fprintf(out, "Found instance %s for job %d\n", instanceID, job.JobID)
-
-			// Log region for debugging
-			region := config.AWSConfig.Region
-			logger.Printf("Using AWS region: %s\n", region)
-
-			// Test basic AWS connectivity
-			logger.Printf("Testing basic AWS connectivity...\n")
-			identity, err := sts.NewFromConfig(config.AWSConfig).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
-			if err != nil {
-				return fmt.Errorf("basic AWS connectivity test failed: %w\n\nThis could indicate:\n1. AWS credentials are not configured properly\n2. Network connectivity issues\n3. DNS resolution problems\n4. Regional service issues", err)
-			}
-			accountID := aws.ToString(identity.Account)
-			logger.Printf("✓ AWS connectivity verified (Account: %s)\n", accountID)
-
-			// Pre-flight checks for required services and permissions
-			logger.Printf("Performing pre-flight checks...\n")
-
-			// Check FIS service access
-			fisClient := fis.NewFromConfig(config.AWSConfig)
-			logger.Printf("Testing FIS service access...\n")
-			_, err = fisClient.ListExperimentTemplates(ctx, &fis.ListExperimentTemplatesInput{})
-			if err != nil {
-				if isEndpointResolutionError(err) {
-					return fmt.Errorf("AWS FIS service endpoint resolution failed in region %s.\n\nThis could indicate:\n1. FIS service is not available in this region\n2. Network/VPC restrictions preventing FIS access\n3. Service endpoint configuration issues\n\nContact AWS support or try a different region.\n\nError: %v", region, err)
-				}
-				if isAccessDenied(err) {
-					return fmt.Errorf("insufficient permissions for AWS FIS in region %s.\n\n%s\nError: %v", region, interruptPermissionsHelp(), err)
-				}
-				logger.Printf("FIS pre-flight check warning: %v\n", err)
-			} else {
-				logger.Printf("✓ FIS service access verified\n")
-			}
-
-			// Check EC2 instance details
-			logger.Printf("Verifying instance %s details...\n", instanceID)
-
-			instanceResp, err := ec2Client.DescribeInstances(ctx, &ec2.DescribeInstancesInput{
-				InstanceIds: []string{instanceID},
-			})
-			if err != nil {
-				return fmt.Errorf("failed to describe instance %s: %w", instanceID, err)
-			}
-
-			if len(instanceResp.Reservations) == 0 || len(instanceResp.Reservations[0].Instances) == 0 {
-				return fmt.Errorf("instance %s not found", instanceID)
-			}
-
-			instance := instanceResp.Reservations[0].Instances[0]
-			if err := checkInterruptTarget(instance, config.StackName, job.Owner+"/"+job.Repo, logger); err != nil {
-				return err
-			}
-			logger.Printf("✓ Instance %s is a running spot instance of stack %s\n", instanceID, config.StackName)
-
-			// From here on roc creates FIS resources, so the first Ctrl-C (or
-			// SIGTERM) stops watching and cleans up instead of ending roc; a
-			// second one ends roc at once.
-			ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-			defer stop()
-			context.AfterFunc(ctx, stop)
-
-			// Trigger spot interruption
-			fmt.Fprintf(out, "Triggering spot interruption on instance %s with %v delay in region %s...\n", instanceID, delay, region)
-
-			experiment, err := createSpotInterruption(ctx, fisClient, iam.NewFromConfig(config.AWSConfig), accountID, []string{instanceID}, delay, region, logger)
-			if err != nil {
-				if ctx.Err() != nil {
-					return errors.New("stopped before the FIS experiment started; nothing was started")
-				}
-				return fmt.Errorf("failed to trigger spot interruption in region %s: %w\n\nTroubleshooting:\n1. Ensure AWS FIS is available in your region\n2. Check IAM permissions for FIS, EC2, and IAM services\n3. Verify the instance %s exists and is a spot instance", region, err, instanceID)
-			}
-
-			experimentID := aws.ToString(experiment.Id)
-			fmt.Fprintf(out, "Started FIS experiment: %s\n", experimentID)
-
-			if shutdownAt, err := monitorExperiment(ctx, fisClient, experiment, delay, out, logger); err != nil {
-				if ctx.Err() == nil {
-					return fmt.Errorf("error monitoring experiment: %w", err)
-				}
-				if shutdownAt.IsZero() {
-					return fmt.Errorf("stopped watching FIS experiment %s; the spot interruption may already be in flight.\n"+
-						"To stop the experiment, run:\n"+
-						"  aws fis stop-experiment --id %s --region %s\n"+
-						"Once the interruption notice has been sent, stopping the experiment does not undo it",
-						experimentID, experimentID, region)
-				}
-				return fmt.Errorf("stopped watching FIS experiment %s after it sent the spot interruption notice; EC2 interrupts instance %s at about %s",
-					experimentID, instanceID, shutdownAt.Format(time.TimeOnly))
-			}
-
-			fmt.Fprintf(out, "Spot interruption completed for instance %s\n", instanceID)
-			return nil
+			return spotInterrupt(ctx, config.AWSConfig, instanceID, delay, "", out, logger)
 		},
 	}
 
@@ -216,42 +136,106 @@ func NewInterruptCmd(stack *Stack) *cobra.Command {
 	return cmd
 }
 
-// checkInterruptTarget refuses an instance roc must not interrupt: one the
-// selected stack did not launch (Flex and Fleet tag every runner instance
-// with the stack name), one that runs another repository's job, one that is
-// not spot, or one that is not running. A Flex job row copies its runner
-// name from GitHub, and a repository's self-hosted runner can take any name,
-// so the instance's own repository tag (set at launch and again when its job
-// starts) must match the job's repository.
-func checkInterruptTarget(instance ec2types.Instance, stackName, repoFullName string, logger *log.Logger) error {
-	instanceID := aws.ToString(instance.InstanceId)
-	var state ec2types.InstanceStateName
-	if instance.State != nil {
-		state = instance.State.Name
-	}
-	logger.Printf("Instance lifecycle: %v, state: %v\n", instance.InstanceLifecycle, state)
+// spotInterrupt has FIS send instanceID a spot interruption after delay,
+// and watches it. FIS assumes roleARN, or, when empty, the account's
+// aws-fis-itn role, created when missing.
+func spotInterrupt(ctx context.Context, cfg aws.Config, instanceID string, delay time.Duration, roleARN string, out io.Writer, logger *log.Logger) error {
+	// Log region for debugging
+	region := cfg.Region
+	logger.Printf("Using AWS region: %s\n", region)
 
-	instanceStack, instanceRepo := "", ""
-	for _, tag := range instance.Tags {
-		switch aws.ToString(tag.Key) {
-		case tagStackName:
-			instanceStack = aws.ToString(tag.Value)
-		case tagRepoFullName:
-			instanceRepo = aws.ToString(tag.Value)
+	// Test basic AWS connectivity
+	logger.Printf("Testing basic AWS connectivity...\n")
+	identity, err := sts.NewFromConfig(cfg).GetCallerIdentity(ctx, &sts.GetCallerIdentityInput{})
+	if err != nil {
+		return fmt.Errorf("basic AWS connectivity test failed: %w\n\nThis could indicate:\n1. AWS credentials are not configured properly\n2. Network connectivity issues\n3. DNS resolution problems\n4. Regional service issues", err)
+	}
+	accountID := aws.ToString(identity.Account)
+	logger.Printf("✓ AWS connectivity verified (Account: %s)\n", accountID)
+
+	// Pre-flight checks for required services and permissions
+	logger.Printf("Performing pre-flight checks...\n")
+
+	// Check FIS service access
+	fisClient := fis.NewFromConfig(cfg)
+	logger.Printf("Testing FIS service access...\n")
+	_, err = fisClient.ListExperimentTemplates(ctx, &fis.ListExperimentTemplatesInput{})
+	if err != nil {
+		if isEndpointResolutionError(err) {
+			return fmt.Errorf("AWS FIS service endpoint resolution failed in region %s.\n\nThis could indicate:\n1. FIS service is not available in this region\n2. Network/VPC restrictions preventing FIS access\n3. Service endpoint configuration issues\n\nContact AWS support or try a different region.\n\nError: %v", region, err)
 		}
+		if isAccessDenied(err) {
+			return fmt.Errorf("insufficient permissions for AWS FIS in region %s.\n\n%s\nError: %v", region, interruptPermissionsHelp(), err)
+		}
+		logger.Printf("FIS pre-flight check warning: %v\n", err)
+	} else {
+		logger.Printf("✓ FIS service access verified\n")
 	}
-	if stackName = strings.TrimSpace(stackName); stackName == "" || instanceStack != stackName {
-		return fmt.Errorf("instance %s does not belong to the selected RunsOn stack %q (its %s tag is %q); roc only interrupts instances the stack launched", instanceID, stackName, tagStackName, instanceStack)
+
+	// Check EC2 instance details
+	logger.Printf("Verifying instance %s details...\n", instanceID)
+
+	instanceResp, err := ec2.NewFromConfig(cfg).DescribeInstances(ctx, &ec2.DescribeInstancesInput{
+		InstanceIds: []string{instanceID},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to describe instance %s: %w", instanceID, err)
 	}
-	if repoFullName = sanitizeTagValue(repoFullName); instanceRepo == "" || !strings.EqualFold(instanceRepo, repoFullName) {
-		return fmt.Errorf("instance %s runs a job of repository %q (its %s tag), not of %s; roc only interrupts the job's own runner", instanceID, instanceRepo, tagRepoFullName, repoFullName)
+
+	if len(instanceResp.Reservations) == 0 || len(instanceResp.Reservations[0].Instances) == 0 {
+		return fmt.Errorf("instance %s not found", instanceID)
 	}
-	if instance.InstanceLifecycle != ec2types.InstanceLifecycleTypeSpot {
+
+	instance := instanceResp.Reservations[0].Instances[0]
+	logger.Printf("Instance lifecycle: %v, state: %v\n", instance.InstanceLifecycle, instance.State.Name)
+
+	if instance.InstanceLifecycle != "spot" {
 		return fmt.Errorf("instance %s is not a spot instance (lifecycle: %v). Spot interruptions can only be triggered on spot instances", instanceID, instance.InstanceLifecycle)
 	}
-	if state != ec2types.InstanceStateNameRunning {
-		return fmt.Errorf("instance %s is not running (state: %v). Instance must be running to trigger spot interruption", instanceID, state)
+
+	if instance.State.Name != "running" {
+		return fmt.Errorf("instance %s is not running (state: %v). Instance must be running to trigger spot interruption", instanceID, instance.State.Name)
 	}
+
+	logger.Printf("✓ Instance %s is a running spot instance\n", instanceID)
+
+	// From here on roc creates FIS resources, so the first Ctrl-C (or
+	// SIGTERM) stops watching and cleans up instead of ending roc; a
+	// second one ends roc at once.
+	ctx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(ctx, stop)
+
+	// Trigger spot interruption
+	fmt.Fprintf(out, "Triggering spot interruption on instance %s with %v delay in region %s...\n", instanceID, delay, region)
+
+	experiment, err := createSpotInterruption(ctx, fisClient, iam.NewFromConfig(cfg), roleARN, accountID, []string{instanceID}, delay, region, logger)
+	if err != nil {
+		if ctx.Err() != nil {
+			return errors.New("stopped before the FIS experiment started; nothing was started")
+		}
+		return fmt.Errorf("failed to trigger spot interruption in region %s: %w\n\nTroubleshooting:\n1. Ensure AWS FIS is available in your region\n2. Check IAM permissions for FIS, EC2, and IAM services\n3. Verify the instance %s exists and is a spot instance", region, err, instanceID)
+	}
+
+	experimentID := aws.ToString(experiment.Id)
+	fmt.Fprintf(out, "Started FIS experiment: %s\n", experimentID)
+
+	if shutdownAt, err := monitorExperiment(ctx, fisClient, experiment, delay, out, logger); err != nil {
+		if ctx.Err() == nil {
+			return fmt.Errorf("error monitoring experiment: %w", err)
+		}
+		if shutdownAt.IsZero() {
+			return fmt.Errorf("stopped watching FIS experiment %s; the spot interruption may already be in flight.\n"+
+				"To stop the experiment, run:\n"+
+				"  aws fis stop-experiment --id %s --region %s\n"+
+				"Once the interruption notice has been sent, stopping the experiment does not undo it",
+				experimentID, experimentID, region)
+		}
+		return fmt.Errorf("stopped watching FIS experiment %s after it sent the spot interruption notice; EC2 interrupts instance %s at about %s",
+			experimentID, instanceID, shutdownAt.Format(time.TimeOnly))
+	}
+
+	fmt.Fprintf(out, "Spot interruption completed for instance %s\n", instanceID)
 	return nil
 }
 
@@ -287,11 +271,13 @@ func isAccessDenied(err error) bool {
 	return false
 }
 
-func createSpotInterruption(ctx context.Context, fisClient interruptFISAPI, iamClient fisRoleAPI, accountID string, instanceIDs []string, delay time.Duration, region string, logger *log.Logger) (*types.Experiment, error) {
-	// Create or get FIS role
-	roleARN, err := getOrCreateFISRole(ctx, iamClient, accountID, logger)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create FIS role: %w", err)
+func createSpotInterruption(ctx context.Context, fisClient interruptFISAPI, iamClient fisRoleAPI, roleARN, accountID string, instanceIDs []string, delay time.Duration, region string, logger *log.Logger) (*types.Experiment, error) {
+	role := &roleARN
+	if roleARN == "" {
+		var err error
+		if role, err = getOrCreateFISRole(ctx, iamClient, accountID, logger); err != nil {
+			return nil, fmt.Errorf("failed to create FIS role: %w", err)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -302,7 +288,7 @@ func createSpotInterruption(ctx context.Context, fisClient interruptFISAPI, iamC
 		Actions:        map[string]types.CreateExperimentTemplateActionInput{},
 		Targets:        map[string]types.CreateExperimentTemplateTargetInput{},
 		StopConditions: []types.CreateExperimentTemplateStopConditionInput{{Source: aws.String("none")}},
-		RoleArn:        roleARN,
+		RoleArn:        role,
 		Description:    aws.String(fmt.Sprintf("trigger spot ITN for instances %v", instanceIDs)),
 	}
 
@@ -330,7 +316,7 @@ func createSpotInterruption(ctx context.Context, fisClient interruptFISAPI, iamC
 	// template to delete and which experiment to report.
 	uncancelled := context.WithoutCancel(ctx)
 
-	logger.Printf("Creating experiment template with role: %s\n", *roleARN)
+	logger.Printf("Creating experiment template with role: %s\n", *role)
 	experimentTemplate, err := fisClient.CreateExperimentTemplate(uncancelled, template)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create experiment template: %w", err)

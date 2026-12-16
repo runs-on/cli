@@ -1,0 +1,10 @@
+# A host pool with overflow cannot give its runner policies of its own.
+runners:
+  guest:
+    cpu: 2
+    ram: 4
+    policies: [deploy-staging]
+pools:
+  metal:
+    runner: guest
+    hosts: { os: linux, arch: arm64, overflow: { runner: 2cpu-linux-arm64 } }
