@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -18,6 +19,7 @@ import (
 var telemetrySignals = []string{"traces", "logs", "metrics"}
 
 type telemetryCaptureObject struct {
+	Bucket     string // v4's log bucket; empty: the replayer's
 	InstanceID string
 	Signal     string // one of telemetrySignals
 	Name       string // the file name
@@ -87,4 +89,44 @@ func listTelemetryCapture(ctx context.Context, client metricsS3API, bucket, role
 		}
 	}
 	return objects, nil
+}
+
+// replayV4 replays the capture of a v4 job's or sandbox's runners: sandboxd
+// uploads <signal>.jsonl under telemetry/ of each sandbox's log prefix, at
+// its end.
+func (r *captureReplayer) replayV4(ctx context.Context, v *v4Stack, target v4LogTarget, signals map[string]bool) error {
+	sess := &v4LogSession{v: v, target: target}
+	res, err := sess.resolve(ctx)
+	if err != nil {
+		return err
+	}
+	if r.s3 == nil {
+		r.s3 = s3.NewFromConfig(v.cfg)
+	}
+	var objects []telemetryCaptureObject
+	for _, sb := range res.Sandboxes {
+		if sb.Logs == nil {
+			continue
+		}
+		instance := sb.ID
+		if sb.Instance != nil && sb.Instance.ID != "" {
+			instance = sb.Instance.ID
+		}
+		bucket, prefix := cmp.Or(sb.Logs.Bucket, v.Bucket), sb.Logs.Prefix+"telemetry/"
+		pages := s3.NewListObjectsV2Paginator(r.s3, &s3.ListObjectsV2Input{Bucket: aws.String(bucket), Prefix: aws.String(prefix)})
+		for pages.HasMorePages() {
+			page, err := pages.NextPage(ctx)
+			if err != nil {
+				return fmt.Errorf("list telemetry capture: %w", err)
+			}
+			for _, o := range page.Contents {
+				key := aws.ToString(o.Key)
+				name := strings.TrimPrefix(key, prefix)
+				if signal := captureSignal(name); signal != "" {
+					objects = append(objects, telemetryCaptureObject{Bucket: bucket, InstanceID: instance, Signal: signal, Name: name, Key: key})
+				}
+			}
+		}
+	}
+	return r.replayObjects(ctx, objects, signals)
 }

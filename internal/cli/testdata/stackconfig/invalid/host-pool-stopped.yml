@@ -1,0 +1,6 @@
+pools:
+  metal:
+    hosts: { os: linux, arch: x64, cpu: 8, ram: 16 }
+    schedule:
+      - name: default
+        stopped: 1

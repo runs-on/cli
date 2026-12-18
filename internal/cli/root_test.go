@@ -45,3 +45,21 @@ func TestDebugFlagOnEveryCommand(t *testing.T) {
 		})
 	}
 }
+
+// migrate is a stack command: roc stack migrate check|config, and no
+// top-level roc migrate.
+func TestMigrateUnderStack(t *testing.T) {
+	root := NewRootCmd(&Stack{})
+	for _, args := range [][]string{{"stack", "migrate", "check"}, {"stack", "migrate", "config"}} {
+		cmd, _, err := root.Find(args)
+		if err != nil {
+			t.Fatalf("Find(%v): %v", args, err)
+		}
+		if got, want := cmd.CommandPath(), "roc "+strings.Join(args, " "); got != want {
+			t.Errorf("Find(%v) = %q, want %q", args, got, want)
+		}
+	}
+	if cmd, _, err := root.Find([]string{"migrate", "check"}); err == nil {
+		t.Errorf("Find(migrate check) = %q, want an unknown command", cmd.CommandPath())
+	}
+}

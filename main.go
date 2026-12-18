@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 
 	"roc/internal/cli"
@@ -13,20 +15,45 @@ import (
 )
 
 func main() {
-	ctx := context.Background()
+	os.Exit(run(context.Background(), os.Args[1:], os.Stderr))
+}
 
+func loadAWSConfig(ctx context.Context, args []string) (aws.Config, error) {
 	cfg, err := config.LoadDefaultConfig(ctx,
 		config.WithRetryer(func() aws.Retryer {
 			return retry.AddWithMaxAttempts(retry.NewStandard(), 10)
 		}),
 	)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "unable to load SDK config: %v\n", err)
-		os.Exit(1)
+		// Vault and whoami build their own IMDS/broker clients and must still
+		// run when shared AWS config loading fails (e.g. a missing AWS_PROFILE).
+		if cli.SkipsAWSConfig(cli.NewRootCmd(cli.NewStack(aws.Config{})), args) {
+			return aws.Config{}, nil
+		}
+		return aws.Config{}, err
+	}
+	return cfg, nil
+}
+
+func run(ctx context.Context, args []string, stderr io.Writer) int {
+	cfg, err := loadAWSConfig(ctx, args)
+	if err != nil {
+		fmt.Fprintf(stderr, "unable to load SDK config: %v\n", err)
+		return 1
 	}
 
-	if err := cli.NewRootCmd(cli.NewStack(cfg)).ExecuteContext(ctx); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+	root := cli.NewRootCmd(cli.NewStack(cfg))
+	root.SetArgs(args)
+	if err := root.ExecuteContext(ctx); err != nil {
+		code := 1
+		var exit *cli.ExitError
+		if errors.As(err, &exit) {
+			code = exit.Code
+		}
+		if msg := err.Error(); msg != "" {
+			fmt.Fprintln(stderr, msg)
+		}
+		return code
 	}
+	return 0
 }

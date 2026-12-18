@@ -1,0 +1,5 @@
+# A built-in runner names an EC2 family and image.
+pools:
+  metal:
+    runner: 2cpu-linux-arm64
+    hosts: { os: linux, arch: arm64, cpu: 2, ram: 4 }
