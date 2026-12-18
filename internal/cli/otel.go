@@ -3,6 +3,7 @@ package cli
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -44,7 +46,7 @@ func newOtelReplayCmd(stack *Stack) *cobra.Command {
 	)
 
 	cmd := &cobra.Command{
-		Use:   "replay JOB_URL",
+		Use:   "replay JOB_URL|SANDBOX",
 		Short: "Send a job's captured traces, logs and metrics to an OTLP endpoint",
 		Long: `Send a job's captured traces, logs and metrics to an OTLP/HTTP endpoint.
 
@@ -63,10 +65,6 @@ part of the runner capture; they reach the backend configured on the stack.`,
   roc otel replay JOB_URL --signals traces`,
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			job, err := parseGitHubJobURL(args[0])
-			if err != nil {
-				return err
-			}
 			target, err := newReplayTarget(endpoint, headers, os.Getenv)
 			if err != nil {
 				return err
@@ -74,6 +72,24 @@ part of the runner capture; they reach the backend configured on the stack.`,
 			selected, err := replaySignals(signals)
 			if err != nil {
 				return err
+			}
+			replayer := &captureReplayer{http: &http.Client{Timeout: 30 * time.Second}, target: target, out: cmd.OutOrStdout()}
+			if isSandboxRef(args[0]) {
+				v, ref, err := stack.loadRef(cmd, args[0])
+				if err != nil {
+					return err
+				}
+				return replayer.replayV4(cmd.Context(), v, v4LogTarget{id: ref.ID, label: v.uri(ref.ID)}, selected)
+			}
+			job, err := parseGitHubJobURL(args[0])
+			if err != nil {
+				return err
+			}
+			// A v4 stack keeps the capture under each sandbox's log prefix.
+			if v, v4Err := stack.v4(cmd, sandboxRef{}); v4Err == nil {
+				return replayer.replayV4(cmd.Context(), v, v4LogTarget{id: strconv.FormatInt(job.JobID, 10), label: job.URL}, selected)
+			} else if !errors.Is(v4Err, errNotV4) {
+				return v4Err
 			}
 
 			config, err := stack.discoverResources(cmd)
@@ -90,14 +106,7 @@ part of the runner capture; they reach the backend configured on the stack.`,
 				return fmt.Errorf("stack %q does not record its runner role ID; upgrade it to capture runner telemetry", config.StackName)
 			}
 
-			replayer := &captureReplayer{
-				s3:     s3.NewFromConfig(config.AWSConfig),
-				bucket: config.CacheBucket,
-				roleID: config.InstanceRoleID,
-				http:   &http.Client{Timeout: 30 * time.Second},
-				target: target,
-				out:    cmd.OutOrStdout(),
-			}
+			replayer.s3, replayer.bucket, replayer.roleID = s3.NewFromConfig(config.AWSConfig), config.CacheBucket, config.InstanceRoleID
 			return replayer.replayJob(cmd.Context(), newJobDiagnosticsResolver(config), config, job, selected)
 		},
 	}
@@ -180,7 +189,7 @@ func (r *captureReplayer) replayJob(ctx context.Context, resolver *jobDiagnostic
 	if err != nil {
 		return err
 	}
-	if err := diagnostics.validateStackProduct(config.Product, config.StackName, job); err != nil {
+	if err := diagnostics.validateStackProduct(config.Product, config.StackName, job.JobID); err != nil {
 		return err
 	}
 	facts := diagnostics.jobFacts(job)
@@ -239,7 +248,7 @@ func (r *captureReplayer) replayObjects(ctx context.Context, objects []telemetry
 // replayObject posts each line of one capture file, unchanged, to the
 // signal's OTLP/HTTP path, and counts the spans it sent per trace.
 func (r *captureReplayer) replayObject(ctx context.Context, object telemetryCaptureObject, signal string, spans map[string]int) (int, error) {
-	output, err := r.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(r.bucket), Key: aws.String(object.Key)})
+	output, err := r.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(cmp.Or(object.Bucket, r.bucket)), Key: aws.String(object.Key)})
 	if err != nil {
 		return 0, fmt.Errorf("fetch: %w", err)
 	}

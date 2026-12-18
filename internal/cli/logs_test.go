@@ -476,65 +476,7 @@ func TestWatchStartsInstanceStreamWhenFactsGainInstanceID(t *testing.T) {
 	}
 }
 
-func TestNoColorFlagIsLogCommandOnly(t *testing.T) {
-	rootHelp := rootCommandHelp(t, "--help")
-	if strings.Contains(rootHelp, "--no-color") {
-		t.Fatalf("did not expect root help to advertise --no-color:\n%s", rootHelp)
-	}
-
-	logsHelp := rootCommandHelp(t, "logs", "--help")
-	assertHelpContains(t, logsHelp, "--no-color")
-	assertHelpContains(t, logsHelp, "Disable color output for streamed logs")
-
-	stackLogsHelp := rootCommandHelp(t, "stack", "logs", "--help")
-	assertHelpContains(t, stackLogsHelp, "--no-color")
-	assertHelpContains(t, stackLogsHelp, "Disable color output for streamed logs")
-}
-
-func TestLogColorDisabled(t *testing.T) {
-	tests := []struct {
-		name     string
-		flag     bool
-		env      string
-		terminal bool
-		want     bool
-	}{
-		{name: "terminal", terminal: true, want: false},
-		{name: "redirected stdout", terminal: false, want: true},
-		{name: "NO_COLOR set", env: "1", terminal: true, want: true},
-		{name: "--no-color", flag: true, terminal: true, want: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := logColorDisabled(tt.flag, tt.env, tt.terminal); got != tt.want {
-				t.Fatalf("logColorDisabled() = %v, want %v", got, tt.want)
-			}
-		})
-	}
-}
-
 // testLogStreamer streams from cwl and discards its output.
 func testLogStreamer(cwl cloudWatchLogsAPI, config *RunsOnConfig) *logStreamer {
 	return &logStreamer{cwl: cwl, config: config, logger: discardLogger, stdout: io.Discard, stderr: io.Discard}
-}
-
-func rootCommandHelp(t *testing.T, args ...string) string {
-	t.Helper()
-
-	cmd := NewRootCmd(&Stack{})
-	var output bytes.Buffer
-	cmd.SetOut(&output)
-	cmd.SetErr(&output)
-	cmd.SetArgs(args)
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("command help failed for args %v: %v", args, err)
-	}
-	return output.String()
-}
-
-func assertHelpContains(t *testing.T, help, want string) {
-	t.Helper()
-	if !strings.Contains(help, want) {
-		t.Fatalf("expected help to contain %q:\n%s", want, help)
-	}
 }

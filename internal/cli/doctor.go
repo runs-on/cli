@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 const (
 	doctorCheckPass = "pass"
 	doctorCheckFail = "fail"
+	doctorCheckWarn = "warn"
 	doctorCheckSkip = "skip"
 )
 
@@ -93,6 +95,8 @@ func doctorStatusSymbol(status string) string {
 		return "✅"
 	case doctorCheckFail:
 		return "❌"
+	case doctorCheckWarn:
+		return "⚠️"
 	case doctorCheckSkip:
 		return "⏭️"
 	default:
@@ -180,6 +184,11 @@ func (d *StackDoctor) checkService(ctx context.Context) {
 		return
 	}
 
+	d.checkECSService(ctx, clusterName, serviceName)
+}
+
+// checkECSService checks that the service runs as many tasks as it wants.
+func (d *StackDoctor) checkECSService(ctx context.Context, clusterName, serviceName string) {
 	consoleURL := fmt.Sprintf("https://%s.console.aws.amazon.com/ecs/v2/clusters/%s/services/%s/configuration/overview", d.cfg.Region, clusterName, serviceName)
 	fmt.Fprintf(d.out, "Checking service (%s)...", consoleURL)
 
@@ -426,6 +435,14 @@ func (d *StackDoctor) cleanup() {
 }
 
 func (d *StackDoctor) Run(ctx context.Context, since time.Duration) error {
+	return d.run(ctx, since, func() {
+		d.checkService(ctx)
+		d.checkHTTPHealth(ctx)
+	})
+}
+
+// run runs checks, fetches the application log and exports the archive.
+func (d *StackDoctor) run(ctx context.Context, since time.Duration, checks func()) error {
 	// Create temporary workspace directory
 	var err error
 	d.workDir, err = os.MkdirTemp("", "roc-doctor-*")
@@ -436,8 +453,7 @@ func (d *StackDoctor) Run(ctx context.Context, since time.Duration) error {
 
 	// Run all checks, but continue on failures so doctor can export partial
 	// results. The failures are reported once the ZIP is written.
-	d.checkService(ctx)
-	d.checkHTTPHealth(ctx)
+	checks()
 	d.fetchLogs(ctx, since)
 
 	// Save results
@@ -475,7 +491,9 @@ This command performs comprehensive health checks on your RunsOn stack:
 - Checks ECS service health
 - Tests endpoint accessibility for Flex stacks
 - Validates service readiness for Flex stacks
-- Fetches application logs
+- On a v4 stack: the controller service, the stack's alarms, the resolver
+  and the sandbox API
+- Fetches application logs (a v4 stack's controller log)
 
 Results are exported as a timestamped ZIP file containing checks.json and logs.
 The command exits non-zero when any check fails, after exporting the ZIP file.
@@ -483,15 +501,21 @@ The command exits non-zero when any check fails, after exporting the ZIP file.
 The stack name can be overridden using the RUNS_ON_STACK_NAME or RUNS_ON_STACK environment variable.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			config, err := stack.discoverResources(cmd)
-			if err != nil {
-				return err
-			}
-
 			// Parse since duration
 			duration, err := time.ParseDuration(since)
 			if err != nil {
 				return fmt.Errorf("invalid --since value: %w", err)
+			}
+			if v, err := stack.v4(cmd, sandboxRef{}); err == nil {
+				return newV4Doctor(v, cmd.OutOrStdout()).RunV4(cmd.Context(), v, duration)
+			} else if !errors.Is(err, errNotV4) {
+				return err
+			} else {
+				debugLogger(cmd).Printf("not a v4 stack: %v", err)
+			}
+			config, err := stack.discoverResources(cmd)
+			if err != nil {
+				return err
 			}
 
 			doctor := NewStackDoctor(config, cmd.OutOrStdout())

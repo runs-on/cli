@@ -1,0 +1,11 @@
+# A guest takes nothing of EC2 from its runner: the controller checks the
+# runner's fields (jobspec.GuestShape).
+runners:
+  big:
+    cpu: 2
+    ram: 4
+    family: [m8g]
+pools:
+  metal:
+    runner: big
+    hosts: { os: linux, arch: arm64 }

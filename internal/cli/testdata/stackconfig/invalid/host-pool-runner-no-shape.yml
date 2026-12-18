@@ -1,0 +1,8 @@
+# Neither hosts nor the runner has the guests' cpu and ram.
+runners:
+  setup:
+    preinstall: echo ready
+pools:
+  metal:
+    runner: setup
+    hosts: { os: linux, arch: arm64 }

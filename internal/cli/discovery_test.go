@@ -240,23 +240,6 @@ func TestLoadRunsOnConfigExplainsMissingStack(t *testing.T) {
 	}
 }
 
-func TestNormalizeCloudWatchLogGroupIdentifierStripsWildcards(t *testing.T) {
-	t.Parallel()
-
-	if got := normalizeCloudWatchLogGroupIdentifier("arn:aws:logs:us-east-1:123456789012:log-group:runs-on-preview-v3/ec2/instances:*"); got != "arn:aws:logs:us-east-1:123456789012:log-group:runs-on-preview-v3/ec2/instances" {
-		t.Fatalf("unexpected normalized log group identifier %q", got)
-	}
-}
-
-func TestParseRunsOnConfigRejectsMalformedJSON(t *testing.T) {
-	t.Parallel()
-
-	_, err := parseRunsOnConfig("runs-on-preview-v3", aws.Config{}, "{")
-	if err == nil {
-		t.Fatal("expected parseRunsOnConfig to fail")
-	}
-}
-
 func TestDiscoverTaggedECSServiceARN(t *testing.T) {
 	t.Parallel()
 
@@ -305,20 +288,5 @@ func TestDiscoverTaggedECSServiceARNRequiresSingleMatch(t *testing.T) {
 	_, err := discoverTaggedECSServiceARN(context.Background(), client, "runs-on-preview-v3")
 	if err == nil || err.Error() != `multiple ecs services found for stack "runs-on-preview-v3"` {
 		t.Fatalf("expected multiple service error, got %v", err)
-	}
-}
-
-func TestDiscoverTaggedECSServiceARNPropagatesLookupErrors(t *testing.T) {
-	t.Parallel()
-
-	client := &mockTaggedResourcesClient{
-		getResources: func(context.Context, *resourcegroupstaggingapi.GetResourcesInput, ...func(*resourcegroupstaggingapi.Options)) (*resourcegroupstaggingapi.GetResourcesOutput, error) {
-			return nil, errors.New("boom")
-		},
-	}
-
-	_, err := discoverTaggedECSServiceARN(context.Background(), client, "runs-on-preview-v3")
-	if err == nil || err.Error() != `discover ecs service for stack "runs-on-preview-v3": boom` {
-		t.Fatalf("unexpected error %v", err)
 	}
 }

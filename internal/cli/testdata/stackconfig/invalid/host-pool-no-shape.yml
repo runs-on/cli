@@ -1,0 +1,3 @@
+pools:
+  metal:
+    hosts: { os: linux, arch: x64 }

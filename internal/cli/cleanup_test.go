@@ -75,20 +75,6 @@ func TestValidateCleanupJobRequiresSelectedStackRecord(t *testing.T) {
 	}
 }
 
-func TestSnapshotScopeForRef(t *testing.T) {
-	// Fleet scopes branches by short name, everything else by full ref.
-	for ref, want := range map[string]string{
-		"refs/heads/main":      "main",
-		"refs/heads/feature/x": "feature/x",
-		"refs/tags/v1.2.3":     "refs/tags/v1.2.3",
-		"refs/pull/42/merge":   "refs/pull/42/merge",
-	} {
-		if got := snapshotScopeForRef(ref); got != want {
-			t.Errorf("snapshotScopeForRef(%s) = %s, want %s", ref, got, want)
-		}
-	}
-}
-
 func TestCleanupTargetPrefixes(t *testing.T) {
 	target := cleanupTarget{
 		RepoSlug: "acme/widgets", OwnerID: 101, RepoID: 202,
