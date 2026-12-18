@@ -9,7 +9,7 @@ mirror; `../` paths and root `make` targets exist only there.
 - Update `README.md` and the `runs-on/runs-on.com` page
   `src/content/docs/maintenance/troubleshooting/cli.mdx` when commands, flags,
   exit codes, output, or a command's AWS and `gh` access change.
-- Never hand-edit version strings in `README.md` or `action.yml`; the root
+- Never hand-edit version strings in `README.md`; the root
   `make sync-metadata` rewrites them from `VERSION`, and CI checks.
 - Never import root-module packages (`runs-on/pkg/...`): the mirror builds roc
   without `../go.work` (`../docs/GO_MODULES.md`). Copy the code and
