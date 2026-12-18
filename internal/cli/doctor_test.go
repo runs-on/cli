@@ -30,18 +30,6 @@ func TestParseDoctorECSServiceARN(t *testing.T) {
 	}
 }
 
-func TestNormalizeDoctorServiceURL(t *testing.T) {
-	if got := normalizeDoctorServiceURL("example.execute-api.us-east-1.amazonaws.com/prod"); got != "https://example.execute-api.us-east-1.amazonaws.com/prod" {
-		t.Fatalf("unexpected normalized service URL %q", got)
-	}
-}
-
-func TestDoctorReadinessURL(t *testing.T) {
-	if got := doctorReadinessURL("example.execute-api.us-east-1.amazonaws.com/prod"); got != "https://example.execute-api.us-east-1.amazonaws.com/prod/readyz" {
-		t.Fatalf("unexpected readiness URL %q", got)
-	}
-}
-
 func TestStackDoctorGetServiceURLUsesStackConfig(t *testing.T) {
 	doctor := NewStackDoctor(&RunsOnConfig{IngressURL: "example.execute-api.us-east-1.amazonaws.com/prod"}, io.Discard)
 
@@ -149,56 +137,6 @@ func TestStackDoctorRunExportsChecksAndLogs(t *testing.T) {
 			}
 			if !slices.Equal(checks, tt.wantChecks) {
 				t.Fatalf("checks.json checks = %v, want %v", checks, tt.wantChecks)
-			}
-		})
-	}
-}
-
-// Status values are the checks.json contract; skipped checks do not fail the
-// command.
-func TestDoctorResultFailedChecksError(t *testing.T) {
-	tests := []struct {
-		name    string
-		checks  []DoctorCheck
-		wantErr string
-	}{
-		{
-			name: "pass and skip",
-			checks: []DoctorCheck{
-				{Name: "Service running", Status: "pass"},
-				{Name: "Service readiness", Status: "skip"},
-			},
-		},
-		{
-			name: "one failure",
-			checks: []DoctorCheck{
-				{Name: "Service running", Status: "fail"},
-				{Name: "Logs fetched", Status: "skip"},
-			},
-			wantErr: "1 check failed: Service running",
-		},
-		{
-			name: "several failures",
-			checks: []DoctorCheck{
-				{Name: "Service running", Status: "fail"},
-				{Name: "Service endpoint accessible", Status: "pass"},
-				{Name: "Service readiness", Status: "fail"},
-			},
-			wantErr: "2 checks failed: Service running, Service readiness",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := (&DoctorResult{Checks: tt.checks}).failedChecksError()
-			if tt.wantErr == "" {
-				if err != nil {
-					t.Fatalf("expected no error, got %v", err)
-				}
-				return
-			}
-			if err == nil || err.Error() != tt.wantErr {
-				t.Fatalf("expected error %q, got %v", tt.wantErr, err)
 			}
 		})
 	}

@@ -1,0 +1,4 @@
+env: production
+pools:
+  default:
+    runner: 2cpu-linux-x64

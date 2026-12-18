@@ -1,0 +1,6 @@
+# An environment's policies are IAM policies' names or ARNs.
+agents:
+  claude_code:
+    ops:
+      runner: 2cpu-linux-x64
+      policies: [""]
